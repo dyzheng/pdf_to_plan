@@ -78,8 +78,8 @@ def parse(
     doi: Optional[str] = typer.Option(None, "--doi", help="DOI of the paper"),
 ) -> None:
     """Parse existing PDF file."""
-    console.print("[yellow]Parse command not yet implemented[/yellow]")
-    console.print("Use 'analyze' command with a DOI instead.")
+    handler = get_handler()
+    asyncio.run(handler.parse_pdf(pdf_path, doi))
 
 
 @app.command()
@@ -87,8 +87,8 @@ def generate(
     doi: str = typer.Argument(..., help="DOI of the paper"),
 ) -> None:
     """Generate implementation plan from parsed content."""
-    console.print("[yellow]Generate command not yet implemented[/yellow]")
-    console.print("Use 'analyze' command instead.")
+    handler = get_handler()
+    asyncio.run(handler.generate_plan(doi))
 
 
 @app.command(name="extract-tests")
@@ -96,8 +96,8 @@ def extract_tests(
     doi: str = typer.Argument(..., help="DOI of the paper"),
 ) -> None:
     """Extract test targets from paper."""
-    console.print("[yellow]Extract-tests command not yet implemented[/yellow]")
-    console.print("Test targets are extracted automatically during 'analyze'.")
+    handler = get_handler()
+    handler.extract_tests(doi)
 
 
 @app.command(name="list")
@@ -142,7 +142,8 @@ def batch(
     parallel: int = typer.Option(5, "--parallel", "-p", help="Number of parallel processes"),
 ) -> None:
     """Process multiple papers in batch."""
-    console.print("[yellow]Batch command not yet implemented[/yellow]")
+    handler = get_handler()
+    asyncio.run(handler.batch_process(dois_file, parallel))
 
 
 @app.command()

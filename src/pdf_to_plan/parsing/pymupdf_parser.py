@@ -4,9 +4,12 @@ import hashlib
 import logging
 import re
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
+
+from ..storage.models import ExtractedTable, FigureReference
+from .table_extractor import TableExtractor
 
 logger = logging.getLogger(__name__)
 
@@ -223,3 +226,31 @@ class PyMuPDFParser:
             for byte_block in iter(lambda: f.read(4096), b""):
                 sha256_hash.update(byte_block)
         return sha256_hash.hexdigest()
+
+    def parse_with_tables(
+        self, pdf_path: Path
+    ) -> Tuple[str, Dict[str, str], float, List[ExtractedTable], List[FigureReference]]:
+        """Parse PDF with table and figure extraction.
+
+        Args:
+            pdf_path: Path to PDF file
+
+        Returns:
+            Tuple of (full_text, sections_dict, quality_score, tables, figures)
+
+        Raises:
+            ValueError: If PDF cannot be parsed
+        """
+        logger.info(f"Parsing PDF with tables: {pdf_path}")
+
+        # First do standard parsing
+        full_text, sections, quality_score = self.parse(pdf_path)
+
+        # Extract tables and figures
+        table_extractor = TableExtractor()
+        tables = table_extractor.extract_tables(str(pdf_path))
+        figures = table_extractor.extract_figure_references(full_text)
+
+        logger.info(f"Extracted {len(tables)} tables and {len(figures)} figure references")
+
+        return full_text, sections, quality_score, tables, figures

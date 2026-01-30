@@ -5,12 +5,15 @@ import logging
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from ..storage.models import (
+    ExtractedTable,
     ImplementationPlan,
+    Material,
     Paper,
     ParsedContent,
+    ResearchProtocol,
     TestTarget,
 )
 
@@ -109,6 +112,78 @@ class Database:
         )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_test_targets_paper_id ON test_targets(paper_id)"
+        )
+
+        # Protocols table (new)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS protocols (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id INTEGER NOT NULL,
+                protocol_id TEXT NOT NULL,
+                protocol_name TEXT NOT NULL,
+                description TEXT,
+                protocol_json TEXT NOT NULL,
+                FOREIGN KEY (paper_id) REFERENCES papers(id)
+            )
+        """)
+
+        # Materials table (new)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS materials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id INTEGER NOT NULL,
+                protocol_id TEXT,
+                name TEXT NOT NULL,
+                material_type TEXT,
+                chemical_formula TEXT,
+                structure_type TEXT,
+                source_text TEXT,
+                FOREIGN KEY (paper_id) REFERENCES papers(id)
+            )
+        """)
+
+        # Extracted tables table (new)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS extracted_tables (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id INTEGER NOT NULL,
+                table_id TEXT NOT NULL,
+                caption TEXT,
+                headers_json TEXT,
+                rows_json TEXT,
+                page_number INTEGER,
+                table_type TEXT,
+                markdown TEXT,
+                FOREIGN KEY (paper_id) REFERENCES papers(id)
+            )
+        """)
+
+        # Verification results table (new)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS verification_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                paper_id INTEGER NOT NULL,
+                accuracy_score REAL,
+                verified_items_json TEXT,
+                corrections_json TEXT,
+                missing_info_json TEXT,
+                verification_date TIMESTAMP,
+                FOREIGN KEY (paper_id) REFERENCES papers(id)
+            )
+        """)
+
+        # Create indexes for new tables
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_protocols_paper_id ON protocols(paper_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_materials_paper_id ON materials(paper_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_extracted_tables_paper_id ON extracted_tables(paper_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_verification_paper_id ON verification_results(paper_id)"
         )
 
         conn.commit()
@@ -418,6 +493,304 @@ class Database:
             cursor.execute("SELECT metadata_json FROM papers ORDER BY year DESC")
             rows = cursor.fetchall()
             return [Paper.model_validate_json(row[0]) for row in rows]
+
+        finally:
+            conn.close()
+
+    def save_protocols(
+        self, paper_doi: str, protocols: List[ResearchProtocol]
+    ) -> List[int]:
+        """Save research protocols to database.
+
+        Args:
+            paper_doi: DOI of the paper
+            protocols: List of ResearchProtocol objects
+
+        Returns:
+            List of protocol IDs
+
+        Raises:
+            ValueError: If save fails
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            # Get paper ID
+            cursor.execute("SELECT id FROM papers WHERE doi = ?", (paper_doi,))
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError(f"Paper not found: {paper_doi}")
+            paper_id = row[0]
+
+            protocol_ids = []
+            for protocol in protocols:
+                cursor.execute(
+                    """
+                    INSERT INTO protocols (paper_id, protocol_id, protocol_name,
+                                          description, protocol_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        paper_id,
+                        protocol.protocol_id,
+                        protocol.protocol_name,
+                        protocol.description,
+                        protocol.model_dump_json(),
+                    ),
+                )
+                protocol_ids.append(cursor.lastrowid)
+
+                # Save materials for this protocol
+                for material in protocol.materials:
+                    cursor.execute(
+                        """
+                        INSERT INTO materials (paper_id, protocol_id, name,
+                                              material_type, chemical_formula,
+                                              structure_type, source_text)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            paper_id,
+                            protocol.protocol_id,
+                            material.name,
+                            material.material_type,
+                            material.chemical_formula,
+                            material.structure_type,
+                            material.source_text,
+                        ),
+                    )
+
+            conn.commit()
+            logger.info(f"Saved {len(protocols)} protocols")
+            return protocol_ids
+
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Failed to save protocols: {e}")
+            raise ValueError(f"Failed to save protocols: {e}")
+        finally:
+            conn.close()
+
+    def save_extracted_tables(
+        self, paper_doi: str, tables: List[ExtractedTable]
+    ) -> List[int]:
+        """Save extracted tables to database.
+
+        Args:
+            paper_doi: DOI of the paper
+            tables: List of ExtractedTable objects
+
+        Returns:
+            List of table IDs
+
+        Raises:
+            ValueError: If save fails
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            # Get paper ID
+            cursor.execute("SELECT id FROM papers WHERE doi = ?", (paper_doi,))
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError(f"Paper not found: {paper_doi}")
+            paper_id = row[0]
+
+            table_ids = []
+            for table in tables:
+                cursor.execute(
+                    """
+                    INSERT INTO extracted_tables (paper_id, table_id, caption,
+                                                 headers_json, rows_json,
+                                                 page_number, table_type, markdown)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        paper_id,
+                        table.table_id,
+                        table.caption,
+                        json.dumps(table.headers),
+                        json.dumps(table.rows),
+                        table.page_number,
+                        table.table_type,
+                        table.markdown,
+                    ),
+                )
+                table_ids.append(cursor.lastrowid)
+
+            conn.commit()
+            logger.info(f"Saved {len(tables)} extracted tables")
+            return table_ids
+
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Failed to save extracted tables: {e}")
+            raise ValueError(f"Failed to save extracted tables: {e}")
+        finally:
+            conn.close()
+
+    def save_verification_result(
+        self, paper_doi: str, verification: Dict[str, Any]
+    ) -> int:
+        """Save verification result to database.
+
+        Args:
+            paper_doi: DOI of the paper
+            verification: Verification result dictionary
+
+        Returns:
+            Verification ID
+
+        Raises:
+            ValueError: If save fails
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            # Get paper ID
+            cursor.execute("SELECT id FROM papers WHERE doi = ?", (paper_doi,))
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError(f"Paper not found: {paper_doi}")
+            paper_id = row[0]
+
+            cursor.execute(
+                """
+                INSERT INTO verification_results (paper_id, accuracy_score,
+                                                 verified_items_json, corrections_json,
+                                                 missing_info_json, verification_date)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    paper_id,
+                    verification.get("accuracy_score", 0),
+                    json.dumps(verification.get("verified_items", [])),
+                    json.dumps(verification.get("corrections", [])),
+                    json.dumps(verification.get("missing_info", [])),
+                    datetime.now().isoformat(),
+                ),
+            )
+
+            verification_id = cursor.lastrowid
+            conn.commit()
+            logger.info(f"Saved verification result (ID: {verification_id})")
+            return verification_id
+
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Failed to save verification result: {e}")
+            raise ValueError(f"Failed to save verification result: {e}")
+        finally:
+            conn.close()
+
+    def get_protocols(self, paper_doi: str) -> List[ResearchProtocol]:
+        """Get research protocols for a paper.
+
+        Args:
+            paper_doi: DOI of the paper
+
+        Returns:
+            List of ResearchProtocol objects
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            cursor.execute(
+                """
+                SELECT pr.protocol_json
+                FROM protocols pr
+                JOIN papers p ON pr.paper_id = p.id
+                WHERE p.doi = ?
+                """,
+                (paper_doi,),
+            )
+            rows = cursor.fetchall()
+            return [ResearchProtocol.model_validate_json(row[0]) for row in rows]
+
+        finally:
+            conn.close()
+
+    def get_extracted_tables(self, paper_doi: str) -> List[ExtractedTable]:
+        """Get extracted tables for a paper.
+
+        Args:
+            paper_doi: DOI of the paper
+
+        Returns:
+            List of ExtractedTable objects
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            cursor.execute(
+                """
+                SELECT table_id, caption, headers_json, rows_json,
+                       page_number, table_type, markdown
+                FROM extracted_tables et
+                JOIN papers p ON et.paper_id = p.id
+                WHERE p.doi = ?
+                """,
+                (paper_doi,),
+            )
+            rows = cursor.fetchall()
+
+            tables = []
+            for row in rows:
+                tables.append(ExtractedTable(
+                    table_id=row[0],
+                    caption=row[1],
+                    headers=json.loads(row[2]) if row[2] else [],
+                    rows=json.loads(row[3]) if row[3] else [],
+                    page_number=row[4],
+                    table_type=row[5],
+                    markdown=row[6] or "",
+                ))
+            return tables
+
+        finally:
+            conn.close()
+
+    def get_materials(self, paper_doi: str) -> List[Material]:
+        """Get materials for a paper.
+
+        Args:
+            paper_doi: DOI of the paper
+
+        Returns:
+            List of Material objects
+        """
+        conn = sqlite3.connect(self.db_path)
+        cursor = conn.cursor()
+
+        try:
+            cursor.execute(
+                """
+                SELECT m.name, m.material_type, m.chemical_formula,
+                       m.structure_type, m.source_text
+                FROM materials m
+                JOIN papers p ON m.paper_id = p.id
+                WHERE p.doi = ?
+                """,
+                (paper_doi,),
+            )
+            rows = cursor.fetchall()
+
+            materials = []
+            for row in rows:
+                materials.append(Material(
+                    name=row[0],
+                    material_type=row[1] or "unknown",
+                    chemical_formula=row[2],
+                    structure_type=row[3],
+                    description="",
+                    source_text=row[4] or "",
+                ))
+            return materials
 
         finally:
             conn.close()

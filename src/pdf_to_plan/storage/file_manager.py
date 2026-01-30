@@ -1,5 +1,6 @@
 """File manager for organizing PDFs and outputs."""
 
+import csv
 import hashlib
 import json
 import logging
@@ -155,14 +156,88 @@ class FileManager:
 **Generated**: {plan.generation_date.strftime('%Y-%m-%d %H:%M:%S')}
 **Model**: {plan.llm_model or 'Unknown'}
 **Complexity**: {plan.estimated_complexity}
+"""
 
+        # Add verification status if available
+        if plan.verification_status:
+            status_icon = "✓" if plan.verification_status == "verified" else "⚠"
+            accuracy = plan.verification_details.get("accuracy_score", "N/A") if plan.verification_details else "N/A"
+            md += f"**Verification**: {status_icon} {plan.verification_status} (accuracy: {accuracy}%)\n"
+
+        md += f"""
 ## Summary
 
 {plan.summary}
 
-## Computational Methods
-
 """
+
+        # Add Research Protocols section if available
+        if plan.protocols:
+            md += "## Research Protocols\n\n"
+            for i, protocol in enumerate(plan.protocols, 1):
+                md += f"### Protocol {i}: {protocol.protocol_name}\n\n"
+                md += f"{protocol.description}\n\n"
+
+                # Materials
+                if protocol.materials:
+                    md += "#### Materials\n\n"
+                    md += "| Name | Type | Formula | Structure |\n"
+                    md += "|------|------|---------|----------|\n"
+                    for mat in protocol.materials:
+                        formula = mat.chemical_formula or "N/A"
+                        struct = mat.structure_type or "N/A"
+                        md += f"| {mat.name} | {mat.material_type} | {formula} | {struct} |\n"
+                    md += "\n"
+
+                # Software packages
+                if protocol.software_packages:
+                    md += "#### Software Packages\n\n"
+                    for sw in protocol.software_packages:
+                        version = f" v{sw.version}" if sw.version else ""
+                        md += f"- **{sw.name}**{version}\n"
+                        if sw.modules:
+                            md += f"  - Modules: {', '.join(sw.modules)}\n"
+                    md += "\n"
+
+                # Key parameters
+                if protocol.key_parameters:
+                    md += "#### Key Parameters\n\n"
+                    md += "| Parameter | Value | Unit | Category |\n"
+                    md += "|-----------|-------|------|----------|\n"
+                    for param in protocol.key_parameters:
+                        unit = param.unit or "N/A"
+                        md += f"| {param.name} | {param.value} | {unit} | {param.category} |\n"
+                    md += "\n"
+
+                # Key considerations
+                if protocol.considerations:
+                    md += "#### Key Considerations\n\n"
+                    for cons in protocol.considerations:
+                        md += f"- **{cons.consideration_type}**: {cons.description}\n"
+                        if cons.impact:
+                            md += f"  - Impact: {cons.impact}\n"
+                    md += "\n"
+
+                # Numerical results
+                if protocol.numerical_results:
+                    md += "#### Numerical Results\n\n"
+                    md += "| Property | Value | Unit | Uncertainty | Confidence |\n"
+                    md += "|----------|-------|------|-------------|------------|\n"
+                    for result in protocol.numerical_results:
+                        unc = f"±{result.uncertainty}" if result.uncertainty else "N/A"
+                        md += f"| {result.property_name} | {result.value} | {result.unit} | {unc} | {result.confidence:.2f} |\n"
+                    md += "\n"
+
+                # Qualitative results
+                if protocol.qualitative_results:
+                    md += "#### Qualitative Findings\n\n"
+                    for qual in protocol.qualitative_results:
+                        md += f"- **Finding**: {qual.finding}\n"
+                        md += f"  - Interpretation: {qual.interpretation}\n"
+                        md += f"  - Significance: {qual.significance}\n"
+                    md += "\n"
+
+        md += "## Computational Methods\n\n"
 
         for i, method in enumerate(plan.methods, 1):
             md += f"""### {i}. {method.name}
@@ -209,6 +284,17 @@ These numerical results can be used to validate the implementation:
             for target in plan.test_targets:
                 tolerance = f"{target.tolerance}" if target.tolerance else "N/A"
                 md += f"| {target.target_name} | {target.target_type} | {target.expected_value} | {target.unit} | {tolerance} | {target.confidence:.2f} |\n"
+
+        # Add extracted tables section
+        if plan.all_tables:
+            md += """\n## Extracted Tables
+
+"""
+            for table in plan.all_tables:
+                md += f"### {table.table_id} (Page {table.page_number})\n\n"
+                if table.caption:
+                    md += f"*{table.caption}*\n\n"
+                md += table.markdown + "\n\n"
 
         md += """\n---
 
@@ -337,3 +423,51 @@ if __name__ == '__main__':
                         file.unlink()
                     cache_dir.rmdir()
             logger.info("Cleaned all cache")
+
+    def save_tables_csv(self, doi: str, plan: ImplementationPlan) -> Path:
+        """Save extracted tables as CSV files.
+
+        Args:
+            doi: DOI identifier
+            plan: ImplementationPlan object
+
+        Returns:
+            Path to tables directory
+        """
+        plan_dir = self.get_plan_dir(doi)
+        tables_dir = plan_dir / "tables"
+        tables_dir.mkdir(parents=True, exist_ok=True)
+
+        for table in plan.all_tables:
+            csv_path = tables_dir / f"{table.table_id}.csv"
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(table.headers)
+                writer.writerows(table.rows)
+
+            logger.info(f"Saved table CSV: {csv_path}")
+
+        return tables_dir
+
+    def save_verification_report(self, doi: str, plan: ImplementationPlan) -> Path:
+        """Save verification report as JSON.
+
+        Args:
+            doi: DOI identifier
+            plan: ImplementationPlan object
+
+        Returns:
+            Path to verification file
+        """
+        plan_dir = self.get_plan_dir(doi)
+        output_path = plan_dir / "verification.json"
+
+        verification_data = {
+            "status": plan.verification_status,
+            "details": plan.verification_details,
+        }
+
+        output_path.write_text(json.dumps(verification_data, indent=2))
+
+        logger.info(f"Saved verification report: {output_path}")
+        return output_path

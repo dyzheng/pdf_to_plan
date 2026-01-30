@@ -2,12 +2,29 @@
 
 import json
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from anthropic import Anthropic
 from pydantic import BaseModel
 
-from ..storage.models import ImplementationPlan
+from ..storage.models import (
+    CalculationParameter,
+    ExtractedTable,
+    FigureReference,
+    ImplementationPlan,
+    KeyConsideration,
+    Material,
+    NumericalResult,
+    QualitativeResult,
+    ResearchProtocol,
+    SoftwarePackage,
+)
+from .prompts import (
+    COMPREHENSIVE_EXTRACTION_PROMPT,
+    MULTI_PROTOCOL_DETECTION_PROMPT,
+    VERIFICATION_PROMPT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -251,3 +268,502 @@ Return a JSON object mapping section names to their content.
         except Exception as e:
             logger.error(f"Failed to detect sections: {e}")
             raise ValueError(f"Section detection failed: {e}")
+
+    async def extract_protocols(
+        self,
+        paper_title: str,
+        full_text: str,
+        sections: Dict[str, str],
+        tables: List[ExtractedTable],
+        figures: List[FigureReference],
+        paper_doi: Optional[str] = None,
+    ) -> ImplementationPlan:
+        """Extract comprehensive research protocols from paper.
+
+        Args:
+            paper_title: Title of the paper
+            full_text: Full text of the paper
+            sections: Detected sections
+            tables: Extracted tables
+            figures: Figure references
+            paper_doi: DOI of the paper
+
+        Returns:
+            ImplementationPlan with protocols
+
+        Raises:
+            ValueError: If extraction fails
+        """
+        logger.info(f"Extracting protocols for: {paper_title}")
+
+        # Get methods and results sections
+        methods_text = sections.get("methods", "") or sections.get("theory", "")
+        results_text = sections.get("results", "")
+
+        if not methods_text:
+            methods_text = full_text[:15000]  # Use beginning of paper
+
+        # Format tables for prompt
+        tables_text = self._format_tables_for_prompt(tables)
+        figures_text = self._format_figures_for_prompt(figures)
+
+        # Build comprehensive extraction prompt
+        prompt = COMPREHENSIVE_EXTRACTION_PROMPT.format(
+            paper_title=paper_title,
+            methods_text=methods_text[:10000],
+            results_text=results_text[:5000] if results_text else "Not available",
+            tables_text=tables_text,
+            figures_text=figures_text,
+        )
+
+        try:
+            response = self.client.messages.create(
+                model=self.model,
+                max_tokens=8000,
+                temperature=self.temperature,
+                messages=[{"role": "user", "content": prompt}],
+                tools=[
+                    {
+                        "name": "record_research_protocols",
+                        "description": "Record extracted research protocols with materials, methods, parameters, and results",
+                        "input_schema": self._get_enhanced_schema(),
+                    }
+                ],
+            )
+
+            # Extract tool use from response
+            plan_data = None
+            for block in response.content:
+                if block.type == "tool_use" and block.name == "record_research_protocols":
+                    plan_data = block.input
+                    break
+
+            if not plan_data:
+                # Fall back to basic plan generation
+                logger.warning("Enhanced extraction failed, falling back to basic")
+                return await self.generate_plan(
+                    paper_title, methods_text, results_text, paper_doi
+                )
+
+            # Build ImplementationPlan from extracted data
+            plan = self._build_plan_from_extraction(plan_data, paper_doi, tables)
+
+            logger.info(
+                f"Extracted {len(plan.protocols)} protocols with "
+                f"{len(plan.methods)} methods"
+            )
+            return plan
+
+        except Exception as e:
+            logger.error(f"Failed to extract protocols: {e}")
+            # Fall back to basic generation
+            return await self.generate_plan(
+                paper_title, methods_text, results_text, paper_doi
+            )
+
+    async def verify_extraction(
+        self,
+        plan: ImplementationPlan,
+        original_text: str,
+    ) -> Dict[str, Any]:
+        """Verify extracted protocol against source text.
+
+        Args:
+            plan: Extracted implementation plan
+            original_text: Original paper text
+
+        Returns:
+            Verification report with accuracy score and corrections
+        """
+        logger.info("Verifying extraction against source")
+
+        # Prepare protocol summary for verification
+        protocol_summary = {
+            "summary": plan.summary,
+            "methods": [
+                {"name": m.name, "type": m.method_type, "software": m.software}
+                for m in plan.methods
+            ],
+            "test_targets": [
+                {"name": t.target_name, "value": t.expected_value, "unit": t.unit}
+                for t in plan.test_targets
+            ],
+            "protocols": [
+                {
+                    "name": p.protocol_name,
+                    "materials": [m.name for m in p.materials],
+                    "software": [s.name for s in p.software_packages],
+                }
+                for p in plan.protocols
+            ],
+        }
+
+        prompt = VERIFICATION_PROMPT.format(
+            protocol_json=json.dumps(protocol_summary, indent=2),
+            original_text=original_text[:15000],
+        )
+
+        try:
+            response = self.client.messages.create(
+                model=self.model,
+                max_tokens=4000,
+                temperature=0.0,
+                messages=[{"role": "user", "content": prompt}],
+                tools=[
+                    {
+                        "name": "record_verification",
+                        "description": "Record verification results",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "accuracy_score": {
+                                    "type": "number",
+                                    "description": "Accuracy score 0-100",
+                                },
+                                "verified_items": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "field": {"type": "string"},
+                                            "value": {"type": "string"},
+                                            "source_quote": {"type": "string"},
+                                        },
+                                    },
+                                },
+                                "corrections": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "field": {"type": "string"},
+                                            "extracted": {"type": "string"},
+                                            "correct": {"type": "string"},
+                                            "source_quote": {"type": "string"},
+                                        },
+                                    },
+                                },
+                                "missing_info": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                },
+                                "confidence_by_section": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                },
+                            },
+                            "required": ["accuracy_score"],
+                        },
+                    }
+                ],
+            )
+
+            # Extract verification results
+            for block in response.content:
+                if block.type == "tool_use" and block.name == "record_verification":
+                    result = block.input
+                    logger.info(f"Verification score: {result.get('accuracy_score', 0)}")
+                    return result
+
+            return {"accuracy_score": 0, "error": "Verification failed"}
+
+        except Exception as e:
+            logger.error(f"Failed to verify extraction: {e}")
+            return {"accuracy_score": 0, "error": str(e)}
+
+    def _format_tables_for_prompt(self, tables: List[ExtractedTable]) -> str:
+        """Format extracted tables for inclusion in prompt.
+
+        Args:
+            tables: List of extracted tables
+
+        Returns:
+            Formatted string
+        """
+        if not tables:
+            return "No tables extracted"
+
+        result = []
+        for table in tables[:5]:  # Limit to first 5 tables
+            result.append(f"### {table.table_id}")
+            if table.caption:
+                result.append(f"Caption: {table.caption}")
+            result.append(table.markdown)
+            result.append("")
+
+        return "\n".join(result)
+
+    def _format_figures_for_prompt(self, figures: List[FigureReference]) -> str:
+        """Format figure references for inclusion in prompt.
+
+        Args:
+            figures: List of figure references
+
+        Returns:
+            Formatted string
+        """
+        if not figures:
+            return "No figure references found"
+
+        result = []
+        for fig in figures[:10]:  # Limit to first 10 figures
+            line = f"- {fig.figure_id}"
+            if fig.caption:
+                line += f": {fig.caption[:100]}"
+            line += f" (Page {fig.page_number}, {fig.relevance})"
+            result.append(line)
+
+        return "\n".join(result)
+
+    def _get_enhanced_schema(self) -> Dict[str, Any]:
+        """Get enhanced JSON schema for protocol extraction.
+
+        Returns:
+            JSON schema dictionary
+        """
+        return {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Brief summary of the paper's computational work",
+                },
+                "protocols": {
+                    "type": "array",
+                    "description": "List of distinct research protocols",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "protocol_id": {"type": "string"},
+                            "protocol_name": {"type": "string"},
+                            "description": {"type": "string"},
+                            "materials": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "material_type": {"type": "string"},
+                                        "chemical_formula": {"type": "string"},
+                                        "structure_type": {"type": "string"},
+                                        "description": {"type": "string"},
+                                        "source_text": {"type": "string"},
+                                    },
+                                    "required": ["name", "material_type", "description", "source_text"],
+                                },
+                            },
+                            "software_packages": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "version": {"type": "string"},
+                                        "modules": {
+                                            "type": "array",
+                                            "items": {"type": "string"},
+                                        },
+                                    },
+                                    "required": ["name"],
+                                },
+                            },
+                            "key_parameters": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "value": {},
+                                        "unit": {"type": "string"},
+                                        "category": {"type": "string"},
+                                        "source_text": {"type": "string"},
+                                    },
+                                    "required": ["name", "value", "category", "source_text"],
+                                },
+                            },
+                            "considerations": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "consideration_type": {"type": "string"},
+                                        "description": {"type": "string"},
+                                        "impact": {"type": "string"},
+                                        "source_text": {"type": "string"},
+                                    },
+                                    "required": ["consideration_type", "description", "source_text"],
+                                },
+                            },
+                            "numerical_results": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "property_name": {"type": "string"},
+                                        "property_type": {"type": "string"},
+                                        "value": {"type": "number"},
+                                        "unit": {"type": "string"},
+                                        "uncertainty": {"type": "number"},
+                                        "conditions": {"type": "string"},
+                                        "comparison_value": {"type": "number"},
+                                        "source_text": {"type": "string"},
+                                        "confidence": {"type": "number"},
+                                    },
+                                    "required": ["property_name", "property_type", "value", "unit", "source_text", "confidence"],
+                                },
+                            },
+                            "qualitative_results": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "finding": {"type": "string"},
+                                        "interpretation": {"type": "string"},
+                                        "significance": {"type": "string"},
+                                        "source_text": {"type": "string"},
+                                    },
+                                    "required": ["finding", "interpretation", "significance", "source_text"],
+                                },
+                            },
+                            "implementation_steps": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "dependencies": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "estimated_complexity": {
+                                "type": "string",
+                                "enum": ["LOW", "MEDIUM", "HIGH"],
+                            },
+                        },
+                        "required": ["protocol_id", "protocol_name", "description"],
+                    },
+                },
+                "methods": {
+                    "type": "array",
+                    "description": "All computational methods used",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "description": {"type": "string"},
+                            "method_type": {"type": "string"},
+                            "software": {"type": "string"},
+                            "parameters": {"type": "object"},
+                            "equations": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "section_text": {"type": "string"},
+                        },
+                        "required": ["name", "description", "method_type", "section_text"],
+                    },
+                },
+                "implementation_steps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "dependencies": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "test_targets": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "target_name": {"type": "string"},
+                            "target_type": {"type": "string"},
+                            "expected_value": {"type": "number"},
+                            "unit": {"type": "string"},
+                            "tolerance": {"type": "number"},
+                            "source_section": {"type": "string"},
+                            "confidence": {"type": "number"},
+                        },
+                        "required": ["target_name", "target_type", "expected_value", "unit", "source_section", "confidence"],
+                    },
+                },
+                "estimated_complexity": {
+                    "type": "string",
+                    "enum": ["LOW", "MEDIUM", "HIGH"],
+                },
+            },
+            "required": ["summary", "methods", "implementation_steps", "estimated_complexity"],
+        }
+
+    def _build_plan_from_extraction(
+        self,
+        data: Dict[str, Any],
+        paper_doi: Optional[str],
+        tables: List[ExtractedTable],
+    ) -> ImplementationPlan:
+        """Build ImplementationPlan from extracted data.
+
+        Args:
+            data: Extracted data from LLM
+            paper_doi: DOI of the paper
+            tables: Extracted tables
+
+        Returns:
+            ImplementationPlan object
+        """
+        # Build protocols list
+        protocols = []
+        for p_data in data.get("protocols", []):
+            protocol = ResearchProtocol(
+                protocol_id=p_data.get("protocol_id", "protocol_1"),
+                protocol_name=p_data.get("protocol_name", "Main Protocol"),
+                description=p_data.get("description", ""),
+                materials=[
+                    Material(**m) for m in p_data.get("materials", [])
+                ],
+                software_packages=[
+                    SoftwarePackage(**s) for s in p_data.get("software_packages", [])
+                ],
+                key_parameters=[
+                    CalculationParameter(**param)
+                    for param in p_data.get("key_parameters", [])
+                ],
+                considerations=[
+                    KeyConsideration(**c) for c in p_data.get("considerations", [])
+                ],
+                numerical_results=[
+                    NumericalResult(**r) for r in p_data.get("numerical_results", [])
+                ],
+                qualitative_results=[
+                    QualitativeResult(**q) for q in p_data.get("qualitative_results", [])
+                ],
+                implementation_steps=p_data.get("implementation_steps", []),
+                dependencies=p_data.get("dependencies", []),
+                estimated_complexity=p_data.get("estimated_complexity", "MEDIUM"),
+            )
+            protocols.append(protocol)
+
+        # Build the plan
+        from ..storage.models import ComputationalMethod, TestTarget
+
+        methods = [
+            ComputationalMethod(**m) for m in data.get("methods", [])
+        ]
+
+        test_targets = [
+            TestTarget(**t) for t in data.get("test_targets", [])
+        ]
+
+        plan = ImplementationPlan(
+            paper_doi=paper_doi or "unknown",
+            summary=data.get("summary", ""),
+            methods=methods,
+            implementation_steps=data.get("implementation_steps", []),
+            dependencies=data.get("dependencies", []),
+            test_targets=test_targets,
+            estimated_complexity=data.get("estimated_complexity", "MEDIUM"),
+            generation_date=datetime.now(),
+            llm_model=self.model,
+            protocols=protocols,
+            all_tables=tables,
+        )
+
+        return plan

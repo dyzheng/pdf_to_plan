@@ -4,10 +4,10 @@ import asyncio
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from rich.console import Console
-from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 from rich.table import Table
 
 from ..acquisition.doi_resolver import DOIResolver
@@ -17,7 +17,7 @@ from ..generation.llm_client import LLMClient
 from ..parsing.pymupdf_parser import PyMuPDFParser
 from ..storage.database import Database
 from ..storage.file_manager import FileManager
-from ..storage.models import Paper, ParsedContent
+from ..storage.models import Paper, ParsedContent, ExtractedTable
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -148,8 +148,10 @@ class CommandHandler:
             )
             self.db.save_paper(paper)
 
-            # Step 3: Parse PDF
+            # Step 3: Parse PDF with tables
             parsed_content = self.db.get_parsed_content(doi)
+            tables = []
+            figures = []
 
             if not parsed_content or force_reparse:
                 with Progress(
@@ -157,9 +159,9 @@ class CommandHandler:
                     TextColumn("[progress.description]{task.description}"),
                     console=console,
                 ) as progress:
-                    task = progress.add_task("Parsing PDF...", total=None)
+                    task = progress.add_task("Parsing PDF with table extraction...", total=None)
 
-                    full_text, sections, quality_score = self.pdf_parser.parse(
+                    full_text, sections, quality_score, tables, figures = self.pdf_parser.parse_with_tables(
                         pdf_path
                     )
 
@@ -174,6 +176,9 @@ class CommandHandler:
                     f"[green]✓[/green] Detected {len(sections)} sections: "
                     f"{', '.join(sections.keys())}"
                 )
+                console.print(
+                    f"[green]✓[/green] Extracted {len(tables)} tables, {len(figures)} figure references"
+                )
 
                 # Save parsed content
                 parsed_content = ParsedContent(
@@ -185,35 +190,31 @@ class CommandHandler:
                     parse_date=datetime.now(),
                 )
                 self.db.save_parsed_content(doi, parsed_content)
+
+                # Save extracted tables
+                if tables:
+                    self.db.save_extracted_tables(doi, tables)
             else:
                 console.print("[green]✓[/green] Using cached parsed content")
+                # Load cached tables
+                tables = self.db.get_extracted_tables(doi)
 
-            # Step 4: Generate implementation plan
+            # Step 4: Generate implementation plan with enhanced extraction
             with Progress(
                 SpinnerColumn(),
                 TextColumn("[progress.description]{task.description}"),
                 console=console,
             ) as progress:
                 task = progress.add_task(
-                    "Generating implementation plan with Claude...", total=None
+                    "Extracting research protocols with Claude...", total=None
                 )
 
-                # Get methods and results sections
-                methods_text = parsed_content.sections.get(
-                    "methods", ""
-                ) or parsed_content.sections.get("theory", "")
-                results_text = parsed_content.sections.get("results")
-
-                if not methods_text:
-                    console.print(
-                        "[yellow]![/yellow] No methods section found, using full text"
-                    )
-                    methods_text = parsed_content.full_text[:10000]  # Limit size
-
-                plan = await self.llm_client.generate_plan(
+                plan = await self.llm_client.extract_protocols(
                     paper_title=paper.title or doi,
-                    methods_text=methods_text,
-                    results_text=results_text,
+                    full_text=parsed_content.full_text,
+                    sections=parsed_content.sections,
+                    tables=tables,
+                    figures=figures,
                     paper_doi=doi,
                 )
 
@@ -223,19 +224,65 @@ class CommandHandler:
                 f"[green]✓[/green] Generated plan with {len(plan.methods)} methods"
             )
             console.print(
-                f"[green]✓[/green] Extracted {len(plan.test_targets)} test targets"
+                f"[green]✓[/green] Extracted {len(plan.protocols)} research protocols"
+            )
+            console.print(
+                f"[green]✓[/green] Found {len(plan.test_targets)} test targets"
             )
             console.print(
                 f"[green]✓[/green] Complexity: {plan.estimated_complexity}"
             )
 
-            # Save plan
+            # Step 5: Verify extraction
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+            ) as progress:
+                task = progress.add_task(
+                    "Verifying extraction accuracy...", total=None
+                )
+
+                verification = await self.llm_client.verify_extraction(
+                    plan, parsed_content.full_text
+                )
+
+                progress.update(task, completed=True)
+
+            accuracy_score = verification.get("accuracy_score", 0)
+            plan.verification_status = "verified" if accuracy_score > 80 else "needs_review"
+            plan.verification_details = verification
+
+            if accuracy_score > 80:
+                console.print(
+                    f"[green]✓[/green] Verification passed (accuracy: {accuracy_score}%)"
+                )
+            else:
+                console.print(
+                    f"[yellow]![/yellow] Verification needs review (accuracy: {accuracy_score}%)"
+                )
+
+            # Save plan and protocols
             self.db.save_implementation_plan(doi, plan)
+            if plan.protocols:
+                self.db.save_protocols(doi, plan.protocols)
+            if verification:
+                self.db.save_verification_result(doi, verification)
 
             # Save output files
             md_path = self.file_manager.save_plan_markdown(doi, plan)
             json_path = self.file_manager.save_plan_json(doi, plan)
             script_path = self.file_manager.save_plan_script(doi, plan)
+
+            # Save tables as CSV if available
+            if plan.all_tables:
+                tables_dir = self.file_manager.save_tables_csv(doi, plan)
+                console.print(f"[green]✓[/green] Saved {len(plan.all_tables)} tables to: {tables_dir}")
+
+            # Save verification report if available
+            if plan.verification_details:
+                verification_path = self.file_manager.save_verification_report(doi, plan)
+                console.print(f"[green]✓[/green] Verification report: {verification_path}")
 
             console.print("\n[bold green]Analysis complete![/bold green]\n")
             console.print(f"Plan saved to: {md_path}")
@@ -432,3 +479,433 @@ class CommandHandler:
             console.print(
                 "[yellow]Specify --cache, --pdfs, or --all to clean[/yellow]"
             )
+
+    async def parse_pdf(self, pdf_path: Path, doi: Optional[str] = None) -> None:
+        """Parse an existing PDF file.
+
+        Args:
+            pdf_path: Path to PDF file
+            doi: Optional DOI identifier (generated from filename if not provided)
+        """
+        console.print(f"\n[bold blue]Parsing PDF: {pdf_path}[/bold blue]\n")
+
+        try:
+            # Generate DOI from filename if not provided
+            if not doi:
+                doi = f"local/{pdf_path.stem}"
+                console.print(f"[yellow]![/yellow] No DOI provided, using: {doi}")
+
+            # Check if file exists
+            if not pdf_path.exists():
+                console.print(f"[red]✗[/red] File not found: {pdf_path}")
+                return
+
+            # Save paper metadata
+            paper = Paper(
+                doi=doi,
+                title=pdf_path.stem.replace("_", " ").replace("-", " ").title(),
+                pdf_path=str(pdf_path),
+                pdf_hash=self.pdf_parser.calculate_hash(pdf_path),
+                download_date=datetime.now(),
+            )
+            self.db.save_paper(paper)
+            console.print(f"[green]✓[/green] Registered paper: {doi}")
+
+            # Parse PDF with tables
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+            ) as progress:
+                task = progress.add_task("Parsing PDF with table extraction...", total=None)
+
+                full_text, sections, quality_score, tables, figures = self.pdf_parser.parse_with_tables(
+                    pdf_path
+                )
+
+                progress.update(task, completed=True)
+
+            word_count = len(full_text.split())
+            console.print(
+                f"[green]✓[/green] Extracted {word_count:,} words "
+                f"(quality: {quality_score:.2f})"
+            )
+            console.print(
+                f"[green]✓[/green] Detected {len(sections)} sections: "
+                f"{', '.join(sections.keys()) if sections else 'none'}"
+            )
+            console.print(
+                f"[green]✓[/green] Extracted {len(tables)} tables, {len(figures)} figure references"
+            )
+
+            # Save parsed content
+            parsed_content = ParsedContent(
+                paper_doi=doi,
+                parser_used="pymupdf",
+                full_text=full_text,
+                sections=sections,
+                quality_score=quality_score,
+                parse_date=datetime.now(),
+            )
+            self.db.save_parsed_content(doi, parsed_content)
+
+            # Save extracted tables
+            if tables:
+                self.db.save_extracted_tables(doi, tables)
+
+            console.print("\n[bold green]Parsing complete![/bold green]\n")
+            console.print(f"Paper registered as: {doi}")
+            console.print(f"\nRun 'pdf-to-plan generate {doi}' to generate implementation plan.")
+
+        except Exception as e:
+            console.print(f"\n[bold red]Error:[/bold red] {e}")
+            logger.exception("Parsing failed")
+            raise
+
+    async def generate_plan(self, doi: str) -> None:
+        """Generate implementation plan from parsed content.
+
+        Args:
+            doi: DOI identifier
+        """
+        console.print(f"\n[bold blue]Generating plan for: {doi}[/bold blue]\n")
+
+        try:
+            # Check if paper exists
+            paper = self.db.get_paper_by_doi(doi)
+            if not paper:
+                console.print(f"[red]✗[/red] Paper not found: {doi}")
+                console.print("Run 'pdf-to-plan parse <pdf_path>' or 'pdf-to-plan analyze <doi>' first.")
+                return
+
+            # Check if parsed content exists
+            parsed_content = self.db.get_parsed_content(doi)
+            if not parsed_content:
+                console.print(f"[red]✗[/red] No parsed content found for: {doi}")
+                console.print("Run 'pdf-to-plan parse <pdf_path>' first.")
+                return
+
+            console.print(f"[green]✓[/green] Found paper: {paper.title or doi}")
+
+            # Load tables
+            tables = self.db.get_extracted_tables(doi)
+            console.print(f"[green]✓[/green] Loaded {len(tables)} extracted tables")
+
+            # Generate implementation plan
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+            ) as progress:
+                task = progress.add_task(
+                    "Extracting research protocols with Claude...", total=None
+                )
+
+                plan = await self.llm_client.extract_protocols(
+                    paper_title=paper.title or doi,
+                    full_text=parsed_content.full_text,
+                    sections=parsed_content.sections,
+                    tables=tables,
+                    figures=[],  # Figures not stored in DB yet
+                    paper_doi=doi,
+                )
+
+                progress.update(task, completed=True)
+
+            console.print(
+                f"[green]✓[/green] Generated plan with {len(plan.methods)} methods"
+            )
+            console.print(
+                f"[green]✓[/green] Extracted {len(plan.protocols)} research protocols"
+            )
+            console.print(
+                f"[green]✓[/green] Found {len(plan.test_targets)} test targets"
+            )
+            console.print(
+                f"[green]✓[/green] Complexity: {plan.estimated_complexity}"
+            )
+
+            # Verify extraction
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+            ) as progress:
+                task = progress.add_task(
+                    "Verifying extraction accuracy...", total=None
+                )
+
+                verification = await self.llm_client.verify_extraction(
+                    plan, parsed_content.full_text
+                )
+
+                progress.update(task, completed=True)
+
+            accuracy_score = verification.get("accuracy_score", 0)
+            plan.verification_status = "verified" if accuracy_score > 80 else "needs_review"
+            plan.verification_details = verification
+
+            if accuracy_score > 80:
+                console.print(
+                    f"[green]✓[/green] Verification passed (accuracy: {accuracy_score}%)"
+                )
+            else:
+                console.print(
+                    f"[yellow]![/yellow] Verification needs review (accuracy: {accuracy_score}%)"
+                )
+
+            # Save plan and protocols
+            self.db.save_implementation_plan(doi, plan)
+            if plan.protocols:
+                self.db.save_protocols(doi, plan.protocols)
+            if verification:
+                self.db.save_verification_result(doi, verification)
+
+            # Save output files
+            md_path = self.file_manager.save_plan_markdown(doi, plan)
+            json_path = self.file_manager.save_plan_json(doi, plan)
+            script_path = self.file_manager.save_plan_script(doi, plan)
+
+            # Save tables as CSV if available
+            if plan.all_tables:
+                tables_dir = self.file_manager.save_tables_csv(doi, plan)
+                console.print(f"[green]✓[/green] Saved {len(plan.all_tables)} tables to: {tables_dir}")
+
+            # Save verification report
+            if plan.verification_details:
+                verification_path = self.file_manager.save_verification_report(doi, plan)
+                console.print(f"[green]✓[/green] Verification report: {verification_path}")
+
+            console.print("\n[bold green]Plan generation complete![/bold green]\n")
+            console.print(f"Plan saved to: {md_path}")
+            console.print(f"JSON data: {json_path}")
+            console.print(f"Python script: {script_path}")
+            console.print(
+                f"\nRun 'pdf-to-plan show {doi}' to view the plan."
+            )
+
+        except Exception as e:
+            console.print(f"\n[bold red]Error:[/bold red] {e}")
+            logger.exception("Plan generation failed")
+            raise
+
+    def extract_tests(self, doi: str) -> None:
+        """Extract and display test targets from a paper.
+
+        Args:
+            doi: DOI identifier
+        """
+        console.print(f"\n[bold blue]Test targets for: {doi}[/bold blue]\n")
+
+        # Get implementation plan
+        plan = self.db.get_implementation_plan(doi)
+
+        if not plan:
+            console.print(f"[red]✗[/red] No plan found for: {doi}")
+            console.print("Run 'pdf-to-plan analyze <doi>' first.")
+            return
+
+        if not plan.test_targets:
+            console.print("[yellow]No test targets found in this paper.[/yellow]")
+            return
+
+        # Display test targets table
+        table = Table(title="Test Targets for Validation")
+        table.add_column("Property", style="cyan")
+        table.add_column("Type", style="blue")
+        table.add_column("Expected Value", style="green")
+        table.add_column("Unit", style="yellow")
+        table.add_column("Tolerance", style="magenta")
+        table.add_column("Confidence", style="white")
+        table.add_column("Source", style="dim")
+
+        for target in plan.test_targets:
+            tolerance = f"±{target.tolerance}" if target.tolerance else "N/A"
+            table.add_row(
+                target.target_name,
+                target.target_type,
+                str(target.expected_value),
+                target.unit,
+                tolerance,
+                f"{target.confidence:.2f}",
+                target.source_section[:20] + "..." if len(target.source_section) > 20 else target.source_section,
+            )
+
+        console.print(table)
+
+        # Also show numerical results from protocols if available
+        if plan.protocols:
+            for protocol in plan.protocols:
+                if protocol.numerical_results:
+                    console.print(f"\n[bold]Additional results from {protocol.protocol_name}:[/bold]")
+                    results_table = Table()
+                    results_table.add_column("Property", style="cyan")
+                    results_table.add_column("Value", style="green")
+                    results_table.add_column("Unit", style="yellow")
+                    results_table.add_column("Uncertainty", style="magenta")
+
+                    for result in protocol.numerical_results:
+                        unc = f"±{result.uncertainty}" if result.uncertainty else "N/A"
+                        results_table.add_row(
+                            result.property_name,
+                            str(result.value),
+                            result.unit,
+                            unc,
+                        )
+
+                    console.print(results_table)
+
+        console.print(f"\n[dim]Total test targets: {len(plan.test_targets)}[/dim]")
+
+    async def batch_process(self, dois_file: Path, parallel: int = 5) -> None:
+        """Process multiple papers in batch.
+
+        Args:
+            dois_file: File containing DOIs (one per line)
+            parallel: Number of parallel processes
+        """
+        console.print(f"\n[bold blue]Batch processing from: {dois_file}[/bold blue]\n")
+
+        try:
+            # Read DOIs from file
+            dois = []
+            with open(dois_file, "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        dois.append(line)
+
+            if not dois:
+                console.print("[yellow]No DOIs found in file.[/yellow]")
+                return
+
+            console.print(f"[green]✓[/green] Found {len(dois)} DOIs to process")
+
+            # Track results
+            results = {"success": [], "failed": [], "skipped": []}
+
+            # Process with progress bar
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TaskProgressColumn(),
+                console=console,
+            ) as progress:
+                task = progress.add_task("Processing papers...", total=len(dois))
+
+                # Process in batches
+                for i in range(0, len(dois), parallel):
+                    batch = dois[i:i + parallel]
+
+                    # Create tasks for parallel processing
+                    tasks = []
+                    for doi in batch:
+                        tasks.append(self._process_single_paper(doi, results))
+
+                    # Run batch in parallel
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+                    progress.update(task, advance=len(batch))
+
+            # Print summary
+            console.print("\n[bold]Batch Processing Summary[/bold]")
+            console.print(f"[green]✓ Success:[/green] {len(results['success'])}")
+            console.print(f"[red]✗ Failed:[/red] {len(results['failed'])}")
+            console.print(f"[yellow]- Skipped:[/yellow] {len(results['skipped'])}")
+
+            if results["failed"]:
+                console.print("\n[bold red]Failed DOIs:[/bold red]")
+                for doi, error in results["failed"]:
+                    console.print(f"  - {doi}: {error}")
+
+            if results["success"]:
+                console.print("\n[bold green]Successfully processed:[/bold green]")
+                for doi in results["success"][:10]:  # Show first 10
+                    console.print(f"  - {doi}")
+                if len(results["success"]) > 10:
+                    console.print(f"  ... and {len(results['success']) - 10} more")
+
+        except Exception as e:
+            console.print(f"\n[bold red]Error:[/bold red] {e}")
+            logger.exception("Batch processing failed")
+            raise
+
+    async def _process_single_paper(self, doi: str, results: dict) -> None:
+        """Process a single paper for batch processing.
+
+        Args:
+            doi: DOI identifier
+            results: Results dictionary to update
+        """
+        try:
+            # Check if already processed
+            existing_plan = self.db.get_implementation_plan(doi)
+            if existing_plan:
+                results["skipped"].append(doi)
+                return
+
+            # Resolve DOI
+            metadata = await self.doi_resolver.get_metadata(doi)
+            pdf_url = await self.doi_resolver.resolve(doi)
+
+            if not pdf_url:
+                results["failed"].append((doi, "Not open access"))
+                return
+
+            # Download PDF
+            pdf_path = self.file_manager.get_pdf_path(doi)
+            if not pdf_path.exists():
+                await self.pdf_downloader.download(pdf_url, pdf_path)
+
+            # Save paper metadata
+            paper = Paper(
+                doi=doi,
+                title=metadata.get("title"),
+                authors=metadata.get("authors"),
+                year=metadata.get("year"),
+                journal=metadata.get("journal"),
+                pdf_path=str(pdf_path),
+                pdf_hash=self.pdf_parser.calculate_hash(pdf_path),
+                download_date=datetime.now(),
+            )
+            self.db.save_paper(paper)
+
+            # Parse PDF
+            full_text, sections, quality_score, tables, figures = self.pdf_parser.parse_with_tables(
+                pdf_path
+            )
+
+            parsed_content = ParsedContent(
+                paper_doi=doi,
+                parser_used="pymupdf",
+                full_text=full_text,
+                sections=sections,
+                quality_score=quality_score,
+                parse_date=datetime.now(),
+            )
+            self.db.save_parsed_content(doi, parsed_content)
+
+            if tables:
+                self.db.save_extracted_tables(doi, tables)
+
+            # Generate plan
+            plan = await self.llm_client.extract_protocols(
+                paper_title=paper.title or doi,
+                full_text=full_text,
+                sections=sections,
+                tables=tables,
+                figures=figures,
+                paper_doi=doi,
+            )
+
+            # Save plan
+            self.db.save_implementation_plan(doi, plan)
+            self.file_manager.save_plan_markdown(doi, plan)
+            self.file_manager.save_plan_json(doi, plan)
+
+            results["success"].append(doi)
+
+        except Exception as e:
+            results["failed"].append((doi, str(e)))
+            logger.warning(f"Failed to process {doi}: {e}")
