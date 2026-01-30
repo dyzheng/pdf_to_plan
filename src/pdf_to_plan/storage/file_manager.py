@@ -1,0 +1,339 @@
+"""File manager for organizing PDFs and outputs."""
+
+import hashlib
+import json
+import logging
+from pathlib import Path
+from typing import Optional
+
+from ..storage.models import ImplementationPlan
+
+logger = logging.getLogger(__name__)
+
+
+class FileManager:
+    """Manage file storage for PDFs, cache, and outputs."""
+
+    def __init__(self, data_dir: Path):
+        """Initialize file manager.
+
+        Args:
+            data_dir: Root data directory
+        """
+        self.data_dir = data_dir
+        self.pdfs_dir = data_dir / "pdfs"
+        self.cache_dir = data_dir / "cache"
+        self.plans_dir = data_dir / "plans"
+
+        # Create directories
+        self.pdfs_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.plans_dir.mkdir(parents=True, exist_ok=True)
+
+        logger.info(f"Initialized file manager: {data_dir}")
+
+    def get_pdf_path(self, doi: str) -> Path:
+        """Get path for storing PDF.
+
+        Args:
+            doi: DOI identifier
+
+        Returns:
+            Path to PDF file
+        """
+        doi_hash = self._hash_doi(doi)
+        return self.pdfs_dir / f"{doi_hash}.pdf"
+
+    def get_cache_dir(self, doi: str) -> Path:
+        """Get cache directory for a paper.
+
+        Args:
+            doi: DOI identifier
+
+        Returns:
+            Path to cache directory
+        """
+        doi_hash = self._hash_doi(doi)
+        cache_dir = self.cache_dir / doi_hash
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return cache_dir
+
+    def get_plan_dir(self, doi: str) -> Path:
+        """Get plan directory for a paper.
+
+        Args:
+            doi: DOI identifier
+
+        Returns:
+            Path to plan directory
+        """
+        doi_hash = self._hash_doi(doi)
+        plan_dir = self.plans_dir / doi_hash
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        return plan_dir
+
+    def save_plan_markdown(self, doi: str, plan: ImplementationPlan) -> Path:
+        """Save plan as Markdown file.
+
+        Args:
+            doi: DOI identifier
+            plan: ImplementationPlan object
+
+        Returns:
+            Path to saved file
+        """
+        plan_dir = self.get_plan_dir(doi)
+        output_path = plan_dir / "plan.md"
+
+        markdown = self._generate_markdown(plan)
+        output_path.write_text(markdown)
+
+        logger.info(f"Saved plan markdown: {output_path}")
+        return output_path
+
+    def save_plan_json(self, doi: str, plan: ImplementationPlan) -> Path:
+        """Save plan as JSON file.
+
+        Args:
+            doi: DOI identifier
+            plan: ImplementationPlan object
+
+        Returns:
+            Path to saved file
+        """
+        plan_dir = self.get_plan_dir(doi)
+        output_path = plan_dir / "plan.json"
+
+        output_path.write_text(plan.model_dump_json(indent=2))
+
+        logger.info(f"Saved plan JSON: {output_path}")
+        return output_path
+
+    def save_plan_script(self, doi: str, plan: ImplementationPlan) -> Path:
+        """Save plan as Python script.
+
+        Args:
+            doi: DOI identifier
+            plan: ImplementationPlan object
+
+        Returns:
+            Path to saved file
+        """
+        plan_dir = self.get_plan_dir(doi)
+        output_path = plan_dir / "implementation.py"
+
+        script = self._generate_script(plan)
+        output_path.write_text(script)
+
+        logger.info(f"Saved plan script: {output_path}")
+        return output_path
+
+    def _hash_doi(self, doi: str) -> str:
+        """Generate hash from DOI for file naming.
+
+        Args:
+            doi: DOI identifier
+
+        Returns:
+            Hash string
+        """
+        # Use first 16 chars of SHA256 hash
+        return hashlib.sha256(doi.encode()).hexdigest()[:16]
+
+    def _generate_markdown(self, plan: ImplementationPlan) -> str:
+        """Generate Markdown representation of plan.
+
+        Args:
+            plan: ImplementationPlan object
+
+        Returns:
+            Markdown string
+        """
+        md = f"""# Implementation Plan
+
+**Paper DOI**: {plan.paper_doi}
+**Generated**: {plan.generation_date.strftime('%Y-%m-%d %H:%M:%S')}
+**Model**: {plan.llm_model or 'Unknown'}
+**Complexity**: {plan.estimated_complexity}
+
+## Summary
+
+{plan.summary}
+
+## Computational Methods
+
+"""
+
+        for i, method in enumerate(plan.methods, 1):
+            md += f"""### {i}. {method.name}
+
+**Type**: {method.method_type}
+**Software**: {method.software or 'Not specified'}
+
+**Description**:
+{method.description}
+
+**Parameters**:
+"""
+            for key, value in method.parameters.items():
+                md += f"- **{key}**: {value}\n"
+
+            if method.equations:
+                md += "\n**Equations**:\n"
+                for eq in method.equations:
+                    md += f"- {eq}\n"
+
+            md += "\n"
+
+        md += """## Implementation Steps
+
+"""
+        for i, step in enumerate(plan.implementation_steps, 1):
+            md += f"{i}. {step}\n"
+
+        if plan.dependencies:
+            md += """\n## Dependencies
+
+"""
+            for dep in plan.dependencies:
+                md += f"- {dep}\n"
+
+        if plan.test_targets:
+            md += """\n## Test Targets
+
+These numerical results can be used to validate the implementation:
+
+| Property | Type | Expected Value | Unit | Tolerance | Confidence |
+|----------|------|----------------|------|-----------|------------|
+"""
+            for target in plan.test_targets:
+                tolerance = f"{target.tolerance}" if target.tolerance else "N/A"
+                md += f"| {target.target_name} | {target.target_type} | {target.expected_value} | {target.unit} | {tolerance} | {target.confidence:.2f} |\n"
+
+        md += """\n---
+
+*Generated by pdf_to_plan*
+"""
+
+        return md
+
+    def _generate_script(self, plan: ImplementationPlan) -> str:
+        """Generate Python script template from plan.
+
+        Args:
+            plan: ImplementationPlan object
+
+        Returns:
+            Python script string
+        """
+        script = f'''"""
+Implementation script for: {plan.paper_doi}
+
+Generated: {plan.generation_date.strftime('%Y-%m-%d %H:%M:%S')}
+Model: {plan.llm_model or 'Unknown'}
+
+Summary:
+{plan.summary}
+"""
+
+# Dependencies
+# {chr(10).join(f"# - {dep}" for dep in plan.dependencies)}
+
+'''
+
+        # Add imports based on method types
+        has_dft = any("DFT" in m.method_type.upper() for m in plan.methods)
+        has_md = any("MD" in m.method_type.upper() for m in plan.methods)
+
+        if has_dft:
+            script += """# DFT calculation imports
+# from ase import Atoms
+# from ase.calculators.vasp import Vasp
+# or
+# from ase.calculators.espresso import Espresso
+
+"""
+
+        if has_md:
+            script += """# MD simulation imports
+# from ase.md.langevin import Langevin
+# from ase import units
+
+"""
+
+        script += """
+def main():
+    \"\"\"Main implementation function.\"\"\"
+
+    # Implementation steps:
+"""
+
+        for i, step in enumerate(plan.implementation_steps, 1):
+            script += f"    # {i}. {step}\n"
+
+        script += "\n"
+
+        # Add method-specific code templates
+        for method in plan.methods:
+            script += f"""
+    # {method.name} ({method.method_type})
+    # Software: {method.software or 'Not specified'}
+    # {method.description}
+"""
+
+            if method.parameters:
+                script += "    # Parameters:\n"
+                for key, value in method.parameters.items():
+                    script += f"    # - {key}: {value}\n"
+
+        # Add test targets
+        if plan.test_targets:
+            script += """
+
+def validate_results():
+    \"\"\"Validate results against test targets.\"\"\"
+    test_targets = {
+"""
+            for target in plan.test_targets:
+                script += f"""        '{target.target_name}': {{
+            'expected': {target.expected_value},
+            'unit': '{target.unit}',
+            'tolerance': {target.tolerance or 'None'},
+            'confidence': {target.confidence}
+        }},
+"""
+            script += """    }
+
+    # TODO: Implement validation logic
+    # Compare calculated values with test_targets
+    pass
+"""
+
+        script += """
+
+if __name__ == '__main__':
+    main()
+"""
+
+        return script
+
+    def clean_cache(self, doi: Optional[str] = None) -> None:
+        """Clean cache directory.
+
+        Args:
+            doi: Optional DOI to clean specific cache, or None for all
+        """
+        if doi:
+            cache_dir = self.get_cache_dir(doi)
+            if cache_dir.exists():
+                for file in cache_dir.iterdir():
+                    file.unlink()
+                cache_dir.rmdir()
+                logger.info(f"Cleaned cache for: {doi}")
+        else:
+            for cache_dir in self.cache_dir.iterdir():
+                if cache_dir.is_dir():
+                    for file in cache_dir.iterdir():
+                        file.unlink()
+                    cache_dir.rmdir()
+            logger.info("Cleaned all cache")
