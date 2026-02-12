@@ -21,8 +21,11 @@ app = typer.Typer(
 console = Console()
 
 
-def get_handler() -> CommandHandler:
+def get_handler(parser_mode: str = "text") -> CommandHandler:
     """Get command handler with loaded config.
+
+    Args:
+        parser_mode: Parser mode - "text", "vision", or "hybrid"
 
     Returns:
         CommandHandler instance
@@ -33,7 +36,7 @@ def get_handler() -> CommandHandler:
     try:
         config = load_config()
         setup_logging(config.log_level)
-        return CommandHandler(config)
+        return CommandHandler(config, parser_mode=parser_mode)
     except ValueError as e:
         console.print(f"[bold red]Configuration Error:[/bold red] {e}")
         console.print("\nPlease set required environment variables:")
@@ -57,9 +60,21 @@ def analyze(
     force_reparse: bool = typer.Option(
         False, "--force-reparse", "-f", help="Force re-parsing even if cached"
     ),
+    parser: str = typer.Option(
+        "text",
+        "--parser",
+        "-p",
+        help="Parser mode: text (PyMuPDF), vision (Claude Vision), hybrid (both with cross-validation)",
+    ),
 ) -> None:
-    """Analyze a paper end-to-end (download, parse, generate plan)."""
-    handler = get_handler()
+    """Analyze a paper end-to-end (download, parse, generate plan).
+
+    Parser modes:
+    - text: Fast text extraction using PyMuPDF (default)
+    - vision: AI-powered visual analysis using Claude's vision capabilities
+    - hybrid: Both methods with cross-validation for maximum accuracy
+    """
+    handler = get_handler(parser_mode=parser)
     asyncio.run(handler.analyze_paper(doi, verbose, force_reparse))
 
 
@@ -134,6 +149,30 @@ def export(
     """Export implementation plan to file."""
     handler = get_handler()
     handler.export_plan(doi, output, format)
+
+
+@app.command(name="brief-plan")
+def brief_plan(
+    doi: str = typer.Argument(..., help="DOI of the paper"),
+    target: Optional[str] = typer.Option(
+        None,
+        "--target",
+        "-t",
+        help="Specific material to focus on (auto-detected if not specified)",
+    ),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Output file path"
+    ),
+) -> None:
+    """Generate minimal implementation plan for a single material.
+
+    Examples:
+        pdf-to-plan brief-plan 10.1234/example
+        pdf-to-plan brief-plan 10.1234/example --target "TiO2"
+        pdf-to-plan brief-plan 10.1234/example -o brief.md
+    """
+    handler = get_handler()
+    asyncio.run(handler.generate_brief_plan(doi, target, output))
 
 
 @app.command()

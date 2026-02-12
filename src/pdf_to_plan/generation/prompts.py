@@ -220,3 +220,32 @@ For each qualitative finding, extract:
 
 Focus on results that could be used to validate a reproduction of this work.
 """
+
+BRIEF_EXTRACTION_PROMPT = """You are analyzing a scientific paper to extract a MINIMAL, FOCUSED implementation plan for a single target material.
+
+Paper Title: {paper_title}
+
+Methods Section:
+{methods_text}
+
+Results Section:
+{results_text}
+
+{target_material_instruction}
+
+Create a BRIEF, CONCISE plan focused on ONE material:
+
+1. **Target Material** (ONE only) - name, formula, structure type, brief description
+2. **Primary Method** (ONE only) - main computational method, software, core parameters
+3. **Key Parameters** (max 10) - only critical parameters for reproduction
+4. **Key Results** (max 5) - numerical values for validation
+5. **Implementation Steps** (5-7 max) - essential actionable steps only
+6. **Dependencies** (max 5) - essential software/tools only
+7. **Brief Summary** (2-3 sentences)
+
+Be CONCISE. This is a quick-reference guide, not a comprehensive protocol.
+"""
+
+TARGET_MATERIAL_AUTO = """Identify the PRIMARY material - the main focus with most detailed parameters and results."""
+
+TARGET_MATERIAL_SPECIFIED = """Focus ONLY on this material: {material_name}"""

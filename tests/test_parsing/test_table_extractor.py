@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.pdf_to_plan.parsing.table_extractor import TableExtractor
+from pdf_to_plan.parsing.table_extractor import TableExtractor
 
 
 class TestTableExtractor:

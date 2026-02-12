@@ -24,11 +24,13 @@ class ParsedContent(BaseModel):
     """Represents parsed content from a PDF."""
 
     paper_doi: str
-    parser_used: str
+    parser_used: str  # "text", "vision", "hybrid"
     full_text: str
     sections: Dict[str, str]  # section_name -> content
     quality_score: float = Field(ge=0.0, le=1.0)
     parse_date: datetime
+    # Hybrid parser validation report
+    validation_report: Optional[Dict[str, Any]] = None
 
 
 class ComputationalMethod(BaseModel):
@@ -175,3 +177,33 @@ class ImplementationPlan(BaseModel):
     all_tables: List[ExtractedTable] = Field(default_factory=list)
     verification_status: Optional[str] = None
     verification_details: Optional[Dict[str, Any]] = None
+
+
+class BriefPlan(BaseModel):
+    """Minimal implementation plan focused on a single material."""
+
+    paper_doi: str
+    paper_title: Optional[str] = None
+    generation_date: datetime
+    llm_model: Optional[str] = None
+
+    # Single target material
+    target_material: Material
+
+    # Primary calculation method only
+    primary_method: ComputationalMethod
+
+    # Limited key parameters (max 10)
+    key_parameters: List[CalculationParameter] = Field(default_factory=list)
+
+    # Key numerical results (max 5)
+    key_results: List[NumericalResult] = Field(default_factory=list)
+
+    # Minimal steps (5-7 max)
+    implementation_steps: List[str] = Field(default_factory=list)
+
+    # Essential dependencies only
+    dependencies: List[str] = Field(default_factory=list)
+
+    estimated_complexity: str  # "LOW", "MEDIUM", "HIGH"
+    brief_summary: str  # 2-3 sentences

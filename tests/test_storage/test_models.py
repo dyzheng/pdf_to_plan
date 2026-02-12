@@ -3,7 +3,7 @@
 import pytest
 from datetime import datetime
 
-from src.pdf_to_plan.storage.models import (
+from pdf_to_plan.storage.models import (
     Material,
     SoftwarePackage,
     CalculationParameter,

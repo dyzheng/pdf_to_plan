@@ -15,9 +15,11 @@ from ..acquisition.pdf_downloader import PDFDownloader
 from ..cli.config import Config
 from ..generation.llm_client import LLMClient
 from ..parsing.pymupdf_parser import PyMuPDFParser
+from ..parsing.hybrid_parser import HybridParser
+from ..parsing.vision_pdf_parser import VisionPDFParser
 from ..storage.database import Database
 from ..storage.file_manager import FileManager
-from ..storage.models import Paper, ParsedContent, ExtractedTable
+from ..storage.models import Paper, ParsedContent, ExtractedTable, BriefPlan
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -26,20 +28,40 @@ console = Console()
 class CommandHandler:
     """Handler for CLI commands."""
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, parser_mode: str = "text"):
         """Initialize command handler.
 
         Args:
             config: Configuration object
+            parser_mode: Parser mode - "text", "vision", or "hybrid"
         """
         self.config = config
+        self.parser_mode = parser_mode
         self.db = Database(config.storage.data_dir / "database.db")
         self.file_manager = FileManager(config.storage.data_dir)
         self.doi_resolver = DOIResolver(config.api.unpaywall_email)
         self.pdf_downloader = PDFDownloader(
             timeout_seconds=config.processing.timeout_seconds
         )
-        self.pdf_parser = PyMuPDFParser()
+
+        # Initialize parsers based on mode
+        self.text_parser = PyMuPDFParser()
+        if parser_mode in ["vision", "hybrid"]:
+            self.vision_parser = VisionPDFParser(
+                api_key=config.api.anthropic_api_key,
+                model=config.api.anthropic_model,
+            )
+        if parser_mode == "hybrid":
+            self.pdf_parser = HybridParser(
+                api_key=config.api.anthropic_api_key,
+                model=config.api.anthropic_model,
+                use_vision_primary=False,
+            )
+        elif parser_mode == "vision":
+            self.pdf_parser = self.vision_parser
+        else:
+            self.pdf_parser = self.text_parser
+
         self.llm_client = LLMClient(
             api_key=config.api.anthropic_api_key,
             model=config.api.anthropic_model,
@@ -159,11 +181,25 @@ class CommandHandler:
                     TextColumn("[progress.description]{task.description}"),
                     console=console,
                 ) as progress:
-                    task = progress.add_task("Parsing PDF with table extraction...", total=None)
-
-                    full_text, sections, quality_score, tables, figures = self.pdf_parser.parse_with_tables(
-                        pdf_path
+                    task = progress.add_task(
+                        f"Parsing PDF with {self.parser_mode} parser...", total=None
                     )
+
+                    # Use appropriate parser based on mode
+                    if self.parser_mode == "hybrid":
+                        full_text, sections, quality_score, tables, figures, validation_report = await self.pdf_parser.parse_with_tables(
+                            pdf_path
+                        )
+                    elif self.parser_mode == "vision":
+                        full_text, sections, quality_score = await self.pdf_parser.parse(pdf_path)
+                        tables = await self.pdf_parser.extract_tables_with_vision(pdf_path)
+                        figures = []
+                        validation_report = None
+                    else:
+                        full_text, sections, quality_score, tables, figures = self.text_parser.parse_with_tables(
+                            pdf_path
+                        )
+                        validation_report = None
 
                     progress.update(task, completed=True)
 
@@ -180,14 +216,23 @@ class CommandHandler:
                     f"[green]✓[/green] Extracted {len(tables)} tables, {len(figures)} figure references"
                 )
 
+                # Show validation report for hybrid mode
+                if validation_report:
+                    console.print(
+                        f"[cyan]ℹ[/cyan] Cross-validation: "
+                        f"agreement={validation_report.get('agreement_score', 0):.2f}, "
+                        f"method={validation_report.get('primary_method', 'unknown')}"
+                    )
+
                 # Save parsed content
                 parsed_content = ParsedContent(
                     paper_doi=doi,
-                    parser_used="pymupdf",
+                    parser_used=self.parser_mode,
                     full_text=full_text,
                     sections=sections,
                     quality_score=quality_score,
                     parse_date=datetime.now(),
+                    validation_report=validation_report,
                 )
                 self.db.save_parsed_content(doi, parsed_content)
 
@@ -909,3 +954,103 @@ class CommandHandler:
         except Exception as e:
             results["failed"].append((doi, str(e)))
             logger.warning(f"Failed to process {doi}: {e}")
+
+    async def generate_brief_plan(
+        self,
+        doi: str,
+        target_material: Optional[str] = None,
+        output_path: Optional[Path] = None,
+    ) -> None:
+        """Generate minimal plan for single material.
+
+        Args:
+            doi: DOI identifier
+            target_material: Optional specific material to focus on
+            output_path: Optional output file path
+        """
+        console.print(f"\n[bold blue]Generating brief plan for: {doi}[/bold blue]\n")
+
+        try:
+            # Check if paper exists
+            paper = self.db.get_paper_by_doi(doi)
+            if not paper:
+                console.print(f"[red]✗[/red] Paper not found: {doi}")
+                console.print(
+                    "Run 'pdf-to-plan parse <pdf_path>' or 'pdf-to-plan analyze <doi>' first."
+                )
+                return
+
+            # Check if parsed content exists
+            parsed_content = self.db.get_parsed_content(doi)
+            if not parsed_content:
+                console.print(f"[red]✗[/red] No parsed content found for: {doi}")
+                console.print("Run 'pdf-to-plan parse <pdf_path>' first.")
+                return
+
+            console.print(f"[green]✓[/green] Found paper: {paper.title or doi}")
+
+            if target_material:
+                console.print(f"[green]✓[/green] Target material: {target_material}")
+            else:
+                console.print("[green]✓[/green] Auto-detecting primary material")
+
+            # Generate brief plan
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                console=console,
+            ) as progress:
+                task = progress.add_task(
+                    "Generating brief plan with Claude...", total=None
+                )
+
+                brief_plan = await self.llm_client.generate_brief_plan(
+                    paper_title=paper.title or doi,
+                    full_text=parsed_content.full_text,
+                    sections=parsed_content.sections,
+                    paper_doi=doi,
+                    target_material=target_material,
+                )
+
+                progress.update(task, completed=True)
+
+            console.print(
+                f"[green]✓[/green] Target: {brief_plan.target_material.name}"
+            )
+            console.print(
+                f"[green]✓[/green] Method: {brief_plan.primary_method.name}"
+            )
+            console.print(
+                f"[green]✓[/green] Parameters: {len(brief_plan.key_parameters)}"
+            )
+            console.print(
+                f"[green]✓[/green] Results: {len(brief_plan.key_results)}"
+            )
+            console.print(
+                f"[green]✓[/green] Complexity: {brief_plan.estimated_complexity}"
+            )
+
+            # Generate markdown
+            markdown = self.file_manager.generate_brief_plan_markdown(brief_plan)
+
+            # Save to output path if specified
+            if output_path:
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_text(markdown)
+                console.print(f"\n[green]✓[/green] Saved to: {output_path}")
+
+            # Also save to plans directory
+            saved_path = self.file_manager.save_brief_plan_markdown(doi, brief_plan)
+            console.print(f"[green]✓[/green] Saved to: {saved_path}")
+
+            # Print to console if no output path
+            if not output_path:
+                console.print("\n" + "=" * 60 + "\n")
+                console.print(markdown)
+
+            console.print("\n[bold green]Brief plan generation complete![/bold green]")
+
+        except Exception as e:
+            console.print(f"\n[bold red]Error:[/bold red] {e}")
+            logger.exception("Brief plan generation failed")
+            raise
